@@ -433,6 +433,9 @@ class Leads extends Security_Controller {
 
         $save_id = $this->Clients_model->ci_save($data, $client_id);
         if ($save_id) {
+            if ($client_id && $new_status_id && isset($existing_lead) && (int)$existing_lead->lead_status_id !== (int)$new_status_id) {
+                $this->_log_lead_status_change($save_id, $existing_lead->lead_status_id, $new_status_id);
+            }
             // sync primary contact in users table
             $name = $data["company_name"];
             $name_parts = explode(" ", $name, 2);
@@ -1339,6 +1342,7 @@ class Leads extends Security_Controller {
         $save_id = $this->Clients_model->ci_save($data, $id);
 
         if ($save_id) {
+            $this->_log_lead_status_change($save_id, $current_status_id, $new_status_id);
             echo json_encode(array("success" => true, "data" => $this->_row_data($save_id), 'id' => $save_id, "message" => app_lang('record_saved')));
         } else {
             echo json_encode(array("success" => false, "message" => app_lang('error_occurred')));
@@ -1438,6 +1442,9 @@ class Leads extends Security_Controller {
         }
 
         $this->Clients_model->ci_save($data, $id);
+        if ($lead_status_id && isset($current_status_id) && isset($new_status_id)) {
+            $this->_log_lead_status_change($id, $current_status_id, $new_status_id);
+        }
         echo json_encode(array("success" => true, "message" => app_lang('record_saved')));
     }
 
@@ -1581,6 +1588,8 @@ class Leads extends Security_Controller {
             echo json_encode(array("success" => false, "message" => app_lang('error_occurred')));
             return;
         }
+
+        $this->_log_lead_status_change($lead_id, $current_status_id, $to_status_id);
 
         // Save internal note if provided
         if ($note) {
@@ -2175,6 +2184,101 @@ class Leads extends Security_Controller {
         return $row_data;
     }
 
+    private function _log_lead_status_change($lead_id, $from_status_id, $to_status_id) {
+        if (!$lead_id || !$to_status_id || (int)$from_status_id === (int)$to_status_id) {
+            return;
+        }
+        try {
+            $lead_status_logs_model = model("App\Models\Lead_status_logs_model");
+            $lead_status_logs_model->log_status_change($lead_id, $this->login_user->id, $from_status_id, $to_status_id);
+        } catch (\Throwable $e) {
+            // Silently ignore if log table is not yet migrated
+        }
+    }
+
+    function user_handle_lead_report() {
+        $this->_validate_leads_report_access();
+
+        $view_data["lead_statuses"] = $this->Lead_status_model->get_details()->getResult();
+        $view_data['users_dropdown'] = json_encode($this->_get_owners_dropdown("filter"));
+
+        // Roles dropdown
+        $roles = $this->Roles_model->get_details()->getResult();
+        $roles_dropdown = array(array("id" => "", "text" => "- " . app_lang("role") . " -"));
+        foreach ($roles as $role) {
+            $roles_dropdown[] = array("id" => $role->id, "text" => $role->title);
+        }
+        $view_data['roles_dropdown'] = json_encode($roles_dropdown);
+
+        // Statuses dropdown
+        $statuses_dropdown = array(array("id" => "", "text" => "- " . app_lang("status") . " -"));
+        foreach ($view_data["lead_statuses"] as $st) {
+            $statuses_dropdown[] = array("id" => $st->id, "text" => $st->title);
+        }
+        $view_data['statuses_dropdown'] = json_encode($statuses_dropdown);
+
+        $view_data['sources_dropdown'] = json_encode($this->_get_sources_dropdown());
+        $lead_countries_model = model("App\Models\Lead_countries_model");
+        $view_data['countries_filter_dropdown'] = json_encode($lead_countries_model->get_country_filter_dropdown());
+        $view_data['labels_dropdown'] = json_encode($this->make_labels_dropdown("client", "", true));
+
+        return $this->template->view("leads/reports/user_handle_lead", $view_data);
+    }
+
+    function user_handle_lead_report_data() {
+        $this->_validate_leads_report_access();
+
+        $options = array(
+            "date_from" => $this->request->getPost("date_from"),
+            "date_to" => $this->request->getPost("date_to"),
+            "user_id" => $this->request->getPost("user_id"),
+            "role_id" => $this->request->getPost("role_id"),
+            "status_id" => $this->request->getPost("status_id"),
+            "source_id" => $this->request->getPost("source_id"),
+            "preferred_country" => $this->request->getPost("preferred_country"),
+            "label_id" => $this->request->getPost("label_id")
+        );
+
+        $lead_status_logs_model = model("App\Models\Lead_status_logs_model");
+        $list_data = $lead_status_logs_model->get_user_handled_leads_summary($options)->getResult();
+
+        $lead_statuses = $this->Lead_status_model->get_details()->getResult();
+        $result_data = array();
+        foreach ($list_data as $data) {
+            $result_data[] = $this->_make_user_handle_lead_row($data, $lead_statuses);
+        }
+
+        echo json_encode(array("data" => $result_data));
+    }
+
+    private function _make_user_handle_lead_row($data, $lead_statuses) {
+        $image_url = get_avatar($data->image);
+        $member = "<span class='avatar avatar-xs mr10'><img src='$image_url' alt=''></span> " . $data->user_name;
+        $role_name = $data->is_admin ? app_lang("admin") : ($data->role_title ? $data->role_title : "-");
+
+        $row_data = array(
+            get_team_member_profile_link($data->user_id, $member),
+            $role_name,
+            (int)$data->total_handled_leads,
+            (int)$data->total_status_changes
+        );
+
+        $status_total_meta = $data->status_total_meta ? $data->status_total_meta : "";
+        $statuses_meta = $status_total_meta ? explode(",", $status_total_meta) : array();
+        $status_total_array = array();
+        foreach ($statuses_meta as $meta) {
+            $status_total = explode("_", $meta);
+            $status_total_array[get_array_value($status_total, 0)] = get_array_value($status_total, 1);
+        }
+
+        foreach ($lead_statuses as $status) {
+            $total = get_array_value($status_total_array, $status->id);
+            $row_data[] = $total ? (int)$total : 0;
+        }
+
+        return $row_data;
+    }
+
     /* batch update modal form */
 
     function batch_update_modal_form() {
@@ -2235,7 +2339,15 @@ class Leads extends Security_Controller {
 
                 foreach ($lead_ids_array as $id) {
                     $this->validate_lead_access($id);
+                    $old_status_id = 0;
+                    if (isset($data["lead_status_id"])) {
+                        $existing_batch_lead = $this->Clients_model->get_one($id);
+                        $old_status_id = $existing_batch_lead ? (int)$existing_batch_lead->lead_status_id : 0;
+                    }
                     $this->Clients_model->ci_save($data, $id);
+                    if (isset($data["lead_status_id"])) {
+                        $this->_log_lead_status_change($id, $old_status_id, $data["lead_status_id"]);
+                    }
                 }
 
                 echo json_encode(array("success" => true, 'message' => app_lang('record_saved')));
@@ -2397,6 +2509,10 @@ class Leads extends Security_Controller {
         if (!$save_id) {
             echo json_encode(array("success" => false, app_lang('error_occurred')));
             return false;
+        }
+
+        if ($data_field == "lead_status_id" && isset($current_status_id) && isset($new_status_id)) {
+            $this->_log_lead_status_change($id, $current_status_id, $new_status_id);
         }
 
         $success_array = array("success" => true, 'id' => $save_id, "message" => app_lang('record_saved'));
