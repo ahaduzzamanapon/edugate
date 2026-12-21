@@ -133,3 +133,4 @@ class Lead_status_logs_model extends Crud_model {
         return $this->db->query($sql);
     }
 }
+
